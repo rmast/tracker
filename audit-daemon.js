@@ -43,6 +43,35 @@ function runGit(args, options = {}) {
   return result;
 }
 
+function getCurrentGitBranch(repoRoot) {
+  const short = runGit(['symbolic-ref', '--short', '-q', 'HEAD'], {
+    cwd: repoRoot,
+    allowFailure: true,
+  });
+
+  if (short.status === 0) {
+    const name = (short.stdout || '').trim();
+    if (name) return name;
+  }
+
+  const sha = runGit(['rev-parse', '--short', 'HEAD'], {
+    cwd: repoRoot,
+    allowFailure: true,
+  });
+
+  const suffix = (sha.stdout || '').trim() || 'unknown';
+  return `detached-${suffix}`;
+}
+
+function branchNameToPathSegment(branchName) {
+  const sanitized = branchName
+    .replace(/[^a-zA-Z0-9._/-]+/g, '_')
+    .replace(/[\\/]+/g, '__')
+    .replace(/^_+|_+$/g, '');
+
+  return sanitized || 'unknown-branch';
+}
+
 function normalizeFsPath(value) {
   const normalized = path.normalize(value).replace(/[\\/]+$/, '');
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
@@ -153,14 +182,15 @@ function shouldKeepTrackedRelativePath(relPosix) {
   return false;
 }
 
-function trackedPathFor(workspaceId, relPosix, blobId) {
+function trackedPathFor(branchPathSegment, workspaceId, relPosix, blobId) {
+  const branchPrefix = `branches/${branchPathSegment}`;
   const contentMatch = relPosix.match(/^chatEditingSessions\/([^/]+)\/contents\/[^/]+$/i);
   if (contentMatch) {
     const sessionGuid = contentMatch[1];
-    return `workspaceStorage/${workspaceId}/chatEditingSessions/${sessionGuid}/contents-by-blob/${blobId}`;
+    return `${branchPrefix}/workspaceStorage/${workspaceId}/chatEditingSessions/${sessionGuid}/contents-by-blob/${blobId}`;
   }
 
-  return `workspaceStorage/${workspaceId}/${relPosix}`;
+  return `${branchPrefix}/workspaceStorage/${workspaceId}/${relPosix}`;
 }
 
 function extractSessionGuid(relPath) {
@@ -237,8 +267,8 @@ function syncAuditIndexFromRef(repoRoot, auditEnv) {
   });
 }
 
-function pruneNoisyPathsFromAuditIndex(repoRoot, auditEnv, workspaceId) {
-  const prefix = `workspaceStorage/${workspaceId}/`;
+function pruneNoisyPathsFromAuditIndex(repoRoot, auditEnv, branchPathSegment, workspaceId) {
+  const prefix = `branches/${branchPathSegment}/workspaceStorage/${workspaceId}/`;
   const listed = runGit(['ls-files', '-z'], {
     cwd: repoRoot,
     env: auditEnv,
@@ -372,6 +402,8 @@ async function buildContext() {
 
   const gitDir = runGit(['rev-parse', '--git-dir'], { cwd: repoRoot }).stdout.trim();
   const gitDirAbs = path.isAbsolute(gitDir) ? gitDir : path.join(repoRoot, gitDir);
+  const sourceBranchName = getCurrentGitBranch(repoRoot);
+  const branchPathSegment = branchNameToPathSegment(sourceBranchName);
   const cacheRoot = path.join(gitDirAbs, 'audit-cache');
   const auditIndexPath = path.join(gitDirAbs, 'audit-index');
 
@@ -384,7 +416,12 @@ async function buildContext() {
   initAuditBranch(repoRoot, auditEnv);
   syncAuditIndexFromRef(repoRoot, auditEnv);
 
-  const removedNoisy = pruneNoisyPathsFromAuditIndex(repoRoot, auditEnv, workspace.workspaceId);
+  const removedNoisy = pruneNoisyPathsFromAuditIndex(
+    repoRoot,
+    auditEnv,
+    branchPathSegment,
+    workspace.workspaceId
+  );
   if (removedNoisy > 0) {
     log(`Pruned ${removedNoisy} noisy paths from audit index`);
   }
@@ -394,6 +431,8 @@ async function buildContext() {
     repoRoot,
     workspaceStorageRoot,
     workspace,
+    sourceBranchName,
+    branchPathSegment,
     gitDirAbs,
     cacheRoot,
     auditIndexPath,
@@ -411,7 +450,13 @@ async function processChangedFile(ctx, absPath) {
   if (!shouldCaptureRelativePath(relPosix)) {
     return;
   }
-  const cacheFilePath = path.join(ctx.cacheRoot, ctx.workspace.workspaceId, rel);
+  const cacheFilePath = path.join(
+    ctx.cacheRoot,
+    'branches',
+    ctx.branchPathSegment,
+    ctx.workspace.workspaceId,
+    rel
+  );
 
   let stat;
   try {
@@ -433,7 +478,7 @@ async function processChangedFile(ctx, absPath) {
   }
 
   const blobId = gitHashBlob(ctx.repoRoot, cacheFilePath);
-  const trackedPath = trackedPathFor(ctx.workspace.workspaceId, relPosix, blobId);
+  const trackedPath = trackedPathFor(ctx.branchPathSegment, ctx.workspace.workspaceId, relPosix, blobId);
   stageBlobToAuditIndex(ctx.repoRoot, ctx.auditEnv, blobId, trackedPath);
 
   const sessionGuid = extractSessionGuid(rel);
@@ -441,7 +486,7 @@ async function processChangedFile(ctx, absPath) {
   const itemLabel = isScratchContentRelativePath(relPosix)
     ? `contents-by-blob/${blobId.slice(0, 12)}`
     : path.basename(rel);
-  const message = `audit(${sessionGuid}): ${localTs} - ${itemLabel}`;
+  const message = `audit(${sessionGuid}) [${ctx.sourceBranchName}]: ${localTs} - ${itemLabel}`;
 
   const committed = commitAuditIndex(ctx.repoRoot, ctx.auditEnv, message);
   if (committed.committed) {
@@ -516,6 +561,7 @@ async function run() {
   log(`cwd: ${ctx.cwd}`);
   log(`workspaceStorage root: ${ctx.workspaceStorageRoot}`);
   log(`workspace match: ${ctx.workspace.workspaceStoragePath}`);
+  log(`source branch: ${ctx.sourceBranchName}`);
   log(`audit index: ${ctx.auditIndexPath}`);
 
   if (onceMode) {
