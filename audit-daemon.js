@@ -119,9 +119,9 @@ async function findWorkspaceStorageRoot() {
   throw new Error(`workspaceStorage not found. Checked: ${candidates.join(', ')}`);
 }
 
-async function findWorkspaceDir(workspaceStorageRoot, cwd) {
+async function findAllWorkspaceDirs(workspaceStorageRoot) {
   const entries = await fs.readdir(workspaceStorageRoot, { withFileTypes: true });
-  const target = normalizeFsPath(cwd);
+  const results = [];
 
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
@@ -131,22 +131,27 @@ async function findWorkspaceDir(workspaceStorageRoot, cwd) {
       const raw = await fs.readFile(workspaceJsonPath, 'utf8');
       const parsed = JSON.parse(raw);
       const folder = parsed && typeof parsed.folder === 'string' ? parsed.folder : null;
-      const parsedPath = fileUriToPath(folder);
-      if (!parsedPath) continue;
+      const folderPath = fileUriToPath(folder);
+      if (!folderPath) continue;
 
-      const normalizedWorkspacePath = normalizeFsPath(parsedPath);
-      if (normalizedWorkspacePath === target) {
-        return {
-          workspaceStoragePath: path.join(workspaceStorageRoot, entry.name),
-          workspaceId: entry.name,
-        };
-      }
+      results.push({
+        workspaceStoragePath: path.join(workspaceStorageRoot, entry.name),
+        workspaceId: entry.name,
+        folderPath,
+      });
     } catch {
       // Ignore unreadable or malformed workspace.json files.
     }
   }
 
-  throw new Error(`No workspaceStorage entry matched cwd: ${cwd}`);
+  return results;
+}
+
+function wsInfoForPath(workspaces, absPath) {
+  return workspaces.find((ws) =>
+    absPath === ws.workspaceStoragePath ||
+    absPath.startsWith(ws.workspaceStoragePath + path.sep)
+  );
 }
 
 function toPosix(relPath) {
@@ -398,12 +403,14 @@ async function buildContext() {
   const cwd = process.cwd();
   const repoRoot = ensureGitRepoRoot(cwd);
   const workspaceStorageRoot = await findWorkspaceStorageRoot();
-  const workspace = await findWorkspaceDir(workspaceStorageRoot, cwd);
+  const workspaces = await findAllWorkspaceDirs(workspaceStorageRoot);
+
+  if (workspaces.length === 0) {
+    throw new Error(`No workspaceStorage entries found under ${workspaceStorageRoot}`);
+  }
 
   const gitDir = runGit(['rev-parse', '--git-dir'], { cwd: repoRoot }).stdout.trim();
   const gitDirAbs = path.isAbsolute(gitDir) ? gitDir : path.join(repoRoot, gitDir);
-  const sourceBranchName = getCurrentGitBranch(repoRoot);
-  const branchPathSegment = branchNameToPathSegment(sourceBranchName);
   const cacheRoot = path.join(gitDirAbs, 'audit-cache');
   const auditIndexPath = path.join(gitDirAbs, 'audit-index');
 
@@ -416,23 +423,41 @@ async function buildContext() {
   initAuditBranch(repoRoot, auditEnv);
   syncAuditIndexFromRef(repoRoot, auditEnv);
 
-  const removedNoisy = pruneNoisyPathsFromAuditIndex(
-    repoRoot,
-    auditEnv,
-    branchPathSegment,
-    workspace.workspaceId
-  );
-  if (removedNoisy > 0) {
-    log(`Pruned ${removedNoisy} noisy paths from audit index`);
+  // Prune noisy legacy paths for every known workspace.
+  let totalPruned = 0;
+  for (const ws of workspaces) {
+    // The branch segment for an old workspace isn't known precisely, so we
+    // scan all index entries for this workspaceId regardless of branch prefix.
+    const listed = runGit(['ls-files', '-z'], { cwd: repoRoot, env: auditEnv }).stdout;
+    const paths = listed.split('\u0000').filter(Boolean);
+    const toRemove = [];
+    for (const trackedPath of paths) {
+      if (!trackedPath.includes(`/workspaceStorage/${ws.workspaceId}/`)) continue;
+      const relPosix = trackedPath.replace(/^.*?\/workspaceStorage\/[^/]+\//, '');
+      if (!shouldKeepTrackedRelativePath(relPosix)) {
+        toRemove.push(trackedPath);
+      }
+    }
+    if (toRemove.length > 0) {
+      const chunkSize = 200;
+      for (let i = 0; i < toRemove.length; i += chunkSize) {
+        runGit(['update-index', '--force-remove', '--', ...toRemove.slice(i, i + chunkSize)], {
+          cwd: repoRoot,
+          env: auditEnv,
+        });
+      }
+      totalPruned += toRemove.length;
+    }
+  }
+  if (totalPruned > 0) {
+    log(`Pruned ${totalPruned} noisy paths from audit index`);
   }
 
   return {
     cwd,
     repoRoot,
     workspaceStorageRoot,
-    workspace,
-    sourceBranchName,
-    branchPathSegment,
+    workspaces,
     gitDirAbs,
     cacheRoot,
     auditIndexPath,
@@ -440,8 +465,8 @@ async function buildContext() {
   };
 }
 
-async function processChangedFile(ctx, absPath) {
-  const rel = path.relative(ctx.workspace.workspaceStoragePath, absPath);
+async function processChangedFile(ctx, wsInfo, absPath) {
+  const rel = path.relative(wsInfo.workspaceStoragePath, absPath);
   if (!rel || rel.startsWith('..')) {
     return;
   }
@@ -450,11 +475,16 @@ async function processChangedFile(ctx, absPath) {
   if (!shouldCaptureRelativePath(relPosix)) {
     return;
   }
+
+  // Resolve branch from the workspace's own repo folder at change time.
+  const sourceBranchName = getCurrentGitBranch(wsInfo.folderPath);
+  const branchPathSegment = branchNameToPathSegment(sourceBranchName);
+
   const cacheFilePath = path.join(
     ctx.cacheRoot,
     'branches',
-    ctx.branchPathSegment,
-    ctx.workspace.workspaceId,
+    branchPathSegment,
+    wsInfo.workspaceId,
     rel
   );
 
@@ -478,7 +508,7 @@ async function processChangedFile(ctx, absPath) {
   }
 
   const blobId = gitHashBlob(ctx.repoRoot, cacheFilePath);
-  const trackedPath = trackedPathFor(ctx.branchPathSegment, ctx.workspace.workspaceId, relPosix, blobId);
+  const trackedPath = trackedPathFor(branchPathSegment, wsInfo.workspaceId, relPosix, blobId);
   stageBlobToAuditIndex(ctx.repoRoot, ctx.auditEnv, blobId, trackedPath);
 
   const sessionGuid = extractSessionGuid(rel);
@@ -486,24 +516,28 @@ async function processChangedFile(ctx, absPath) {
   const itemLabel = isScratchContentRelativePath(relPosix)
     ? `contents-by-blob/${blobId.slice(0, 12)}`
     : path.basename(rel);
-  const message = `audit(${sessionGuid}) [${ctx.sourceBranchName}]: ${localTs} - ${itemLabel}`;
+  const message = `audit(${sessionGuid}) [${sourceBranchName}]: ${localTs} - ${itemLabel}`;
 
   const committed = commitAuditIndex(ctx.repoRoot, ctx.auditEnv, message);
   if (committed.committed) {
-    log(`Audit commit ${committed.commit.slice(0, 12)} for ${relPosix}`);
+    log(`Audit commit ${committed.commit.slice(0, 12)} [${wsInfo.workspaceId.slice(0, 8)}] for ${relPosix}`);
   }
 }
 
 function createWatcher(ctx) {
-  const roots = [
-    path.join(ctx.workspace.workspaceStoragePath, 'chatSessions', '*.jsonl'),
-    path.join(ctx.workspace.workspaceStoragePath, 'chatEditingSessions', '*', 'state.json'),
-    path.join(ctx.workspace.workspaceStoragePath, 'chatEditingSessions', '*', 'contents', '*'),
-    path.join(ctx.workspace.workspaceStoragePath, 'GitHub.copilot-chat', '**', '*.jsonl'),
-    path.join(ctx.workspace.workspaceStoragePath, 'GitHub.copilot-chat', '**', 'Memory.md'),
-    path.join(ctx.workspace.workspaceStoragePath, 'mighty-bird.github-copilot-chat', '**', '*.jsonl'),
-    path.join(ctx.workspace.workspaceStoragePath, 'mighty-bird.github-copilot-chat', '**', 'Memory.md'),
+  const globs = [
+    'chatSessions/*.jsonl',
+    'chatEditingSessions/*/state.json',
+    'chatEditingSessions/*/contents/*',
+    'GitHub.copilot-chat/**/*.jsonl',
+    'GitHub.copilot-chat/**/Memory.md',
+    'mighty-bird.github-copilot-chat/**/*.jsonl',
+    'mighty-bird.github-copilot-chat/**/Memory.md',
   ];
+
+  const roots = ctx.workspaces.flatMap((ws) =>
+    globs.map((g) => path.join(ws.workspaceStoragePath, g))
+  );
 
   const watcher = chokidar.watch(roots, {
     ignoreInitial: false,
@@ -522,8 +556,10 @@ function createWatcher(ctx) {
 
     const timer = setTimeout(async () => {
       timers.delete(filePath);
+      const wsInfo = wsInfoForPath(ctx.workspaces, filePath);
+      if (!wsInfo) return;
       try {
-        await processChangedFile(ctx, filePath);
+        await processChangedFile(ctx, wsInfo, filePath);
       } catch (err) {
         log(`Error processing ${filePath}: ${err.message}`);
       }
@@ -560,35 +596,40 @@ async function run() {
 
   log(`cwd: ${ctx.cwd}`);
   log(`workspaceStorage root: ${ctx.workspaceStorageRoot}`);
-  log(`workspace match: ${ctx.workspace.workspaceStoragePath}`);
-  log(`source branch: ${ctx.sourceBranchName}`);
+  log(`workspaces found: ${ctx.workspaces.length}`);
+  for (const ws of ctx.workspaces) {
+    log(`  [${ws.workspaceId.slice(0, 8)}] ${ws.folderPath}`);
+  }
   log(`audit index: ${ctx.auditIndexPath}`);
 
   if (onceMode) {
-    const seeds = [
-      path.join(ctx.workspace.workspaceStoragePath, 'chatSessions'),
-      path.join(ctx.workspace.workspaceStoragePath, 'chatEditingSessions'),
-      path.join(ctx.workspace.workspaceStoragePath, 'GitHub.copilot-chat'),
-      path.join(ctx.workspace.workspaceStoragePath, 'mighty-bird.github-copilot-chat'),
+    const seedDirs = [
+      'chatSessions',
+      'chatEditingSessions',
+      'GitHub.copilot-chat',
+      'mighty-bird.github-copilot-chat',
     ];
 
-    for (const seed of seeds) {
-      if (!(await pathExists(seed))) continue;
-      const stack = [seed];
-      while (stack.length) {
-        const current = stack.pop();
-        const stat = await fs.stat(current).catch(() => null);
-        if (!stat) continue;
+    for (const wsInfo of ctx.workspaces) {
+      for (const subDir of seedDirs) {
+        const seed = path.join(wsInfo.workspaceStoragePath, subDir);
+        if (!(await pathExists(seed))) continue;
+        const stack = [seed];
+        while (stack.length) {
+          const current = stack.pop();
+          const stat = await fs.stat(current).catch(() => null);
+          if (!stat) continue;
 
-        if (stat.isDirectory()) {
-          const children = await fs.readdir(current);
-          for (const child of children) {
-            stack.push(path.join(current, child));
+          if (stat.isDirectory()) {
+            const children = await fs.readdir(current);
+            for (const child of children) {
+              stack.push(path.join(current, child));
+            }
+            continue;
           }
-          continue;
-        }
 
-        await processChangedFile(ctx, current);
+          await processChangedFile(ctx, wsInfo, current);
+        }
       }
     }
 
