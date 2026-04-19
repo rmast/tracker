@@ -1,0 +1,78 @@
+## Plan: Node.js Audit Daemon voor Copilot Sessies
+
+**TL;DR**: Een `audit-daemon.js` script dat de GitHub Copilot workspaceStorage monitort voor het huidige project, gewijzigde bestanden kopieert naar `.git/audit-cache/`, en deze via een aparte Git index committet naar een orphan branch `audit/intent-log`. Locked bestanden (actieve `.jsonl` en `state.vscdb`) worden overgeslagen.
+
+---
+
+**Steps**
+
+### Phase 1 — Workspace detectie (geen SQLite nodig)
+
+1. Itereer over alle submappen van `~/.config/Code/User/workspaceStorage/`
+2. Lees in elke submap `workspace.json` — als `folder` matcht met `file://<process.cwd()>`, is dat de juiste submap
+3. **Sla `state.vscdb` volledig over** — workspace-matching is al opgelost via `workspace.json` alleen
+4. Sla het gevonden pad op als `watchRoot`
+
+### Phase 2 — Lock-detectie wrapper
+
+5. Implementeer `safeCopy(src, dest)`: probeer `fs.copyFile`, vang `EBUSY / EPERM / EACCES` op → log "skipped (locked)" en return zonder crash
+6. Pas dit toe op **alle** bestandsoperaties in de watcher-callbacks
+
+Phase 2b: Als EBUSY optreedt, plan dan een éénmalige retry na 2 seconden. Dit vangt het scenario op waarbij de Agent een heel lang antwoord geeft en het bestand gedurende meerdere debounces "bezet" houdt.
+
+### Phase 3 — Chokidar watcher
+
+7. Watch patronen binnen `watchRoot`:
+   - `chatSessions/*.jsonl`
+   - `chatEditingSessions/*/state.json`
+   - `GitHub.copilot-chat/**` (voor toekomstige `Memory.md` en debug-logs)
+8. Negeer ignoreInitial=false zodat bestaande staat ook geindexeerd wordt bij start
+9. Debounce events per bestand (500ms) om write-storms te voorkomen
+
+### Phase 4 — Shadow Git index & commit
+
+"Zorg dat de daemon bij het opstarten controleert of refs/heads/audit/intent-log al bestaat. Zo niet, gebruik dan een lege boom (git hash-object -t tree /dev/null) als ouderloze startpunt voor de eerste commit. Dit voorkomt dat de audit-geschiedenis ooit gemerged kan worden met de main code-base."
+
+10. Bij elke wijziging: kopieer bestand naar `.git/audit-cache/<relatief-pad>`
+11. Voer uit met `GIT_INDEX_FILE=.git/audit-index`:
+    - `git update-index --add --cacheinfo` of `git add` via custom env
+    - `git commit-tree` → `git update-ref refs/heads/audit/intent-log`
+12. Orphan branch wordt aangemaakt bij eerste commit als deze nog niet bestaat
+13. Commit message formaat: `audit(<sessie-GUID>): <lokale-timestamp> - <bestandsnaam>`
+
+
+
+
+
+### Phase 5 — Achtergrondproces
+
+14. Voeg `--watch` mode toe met graceful shutdown (SIGTERM/SIGINT handler)
+15. Documenteer PM2-commando: `pm2 start audit-daemon.js --name copilot-audit`
+16. Alternatief: simpele shell-loop als PM2 niet beschikbaar is
+
+---
+
+**Relevant files**
+- `/home/rmast/tracker/workspaceStorage/2875d766624d6c77d47818b3f3a3b0ef/workspace.json` — bevestigt detectie-strategie via `folder` property
+- `/home/rmast/tracker/workspaceStorage/2875d766624d6c77d47818b3f3a3b0ef/chatSessions/58b9efff-cd05-463e-a623-f95e8826a0f5.jsonl` — primair te monitoren bestand
+- `/home/rmast/tracker/workspaceStorage/2875d766624d6c77d47818b3f3a3b0ef/chatEditingSessions/58b9efff-cd05-463e-a623-f95e8826a0f5/state.json` — editing session state
+
+**Dependencies** (npm packages)
+- `chokidar` — filesystem watcher
+- Geen SQLite-driver nodig (bewust vermeden)
+
+---
+
+**Verification**
+1. Start daemon, maak een nieuwe Copilot chat → check of commit verschijnt op `audit/intent-log` branch: `git log audit/intent-log --oneline`
+2. Verifieer dat `git status` en `git diff --cached` op main branch ongewijzigd blijven
+3. Test lock-skip: laat daemon draaien terwijl VS Code actief is → geen crashes bij locked `.jsonl`
+4. `git show audit/intent-log:chatSessions/<guid>.jsonl` toont chat-inhoud
+
+---
+
+**Decisions**
+- **Geen `state.vscdb`**: workspace-matching via `workspace.json` is voldoende en vermijdt alle SQLite-lock problemen
+- **Scope**: alleen lezen/archiveren, geen schrijven naar VS Code bestanden
+- **Orphan branch**: `audit/intent-log` staat volledig los van `main`, geen merge-conflicten mogelijk
+- **Uitgesloten**: cross-platform Windows-pad (`%APPDATA%`) is voorbereid maar niet primair getest op Linux
