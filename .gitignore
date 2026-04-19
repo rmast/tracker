@@ -1,0 +1,14 @@
+node_modules/
+.npm/
+.pnpm-store/
+
+# Local runtime logs
+*.log
+npm-debug.log*
+
+# PM2 local files (optional)
+.pm2/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db

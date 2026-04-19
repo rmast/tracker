@@ -1,0 +1,24 @@
+{
+  "name": "tracker",
+  "version": "1.0.0",
+  "description": "Copilot audit daemon with isolated git audit branch and index",
+  "main": "audit-daemon.js",
+  "scripts": {
+    "start": "node audit-daemon.js --watch",
+    "once": "node audit-daemon.js --once",
+    "check": "node --check audit-daemon.js",
+    "test": "npm run check"
+  },
+  "keywords": [
+    "audit",
+    "copilot",
+    "git",
+    "compliance",
+    "daemon"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "chokidar": "^5.0.0"
+  }
+}
